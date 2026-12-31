@@ -10,6 +10,18 @@ import numpy as np
 
 from match import FAIL, INFO, WARN, CannotCheck, Finding, runs, total
 
+# Where each camera is on the robot: metres forward, left and up, then degrees tilted up and turned left.
+# From VisionConstants.java. Change it when a camera moves or a new robot has other names.
+MOUNTS = {
+    "front_left": (0.333, 0.133, 0.322, 25, 0),
+    "front_right": (0.333, -0.133, 0.322, 25, 0),
+    "left": (0.324, 0.338, 0.426, 20, 90),
+    "right": (0.324, -0.338, 0.426, 20, -90),
+}
+# How far to the side and up or down a camera surely sees, as tangents. A bit less than the 0.58 and 0.45 it can really see
+VIEW = (0.5, 0.33)
+NORMAL = 0.93  # Share of those tags that cameras saw in 47 matches of 2026
+
 ESTIMATES = ("/RealOutputs/Odometry/EstimatedPose", "/RealOutputs/Odometry/Robot")
 
 
@@ -332,6 +344,166 @@ def camera_rate(m, loc):
     return out
 
 
+def _expected(m, loc, step=0.2):
+    """Tags that were surely in front of a camera, and whether it saw them.
+
+    One row per camera, tag and moment: camera, time, place in the picture (side, down), distance, turn rate, speed, seen.
+    """
+    loc.seen  # Reads the pictures too
+    cams = [c for c in loc.frames if c in MOUNTS]
+    if not cams:
+        raise CannotCheck("where these cameras are on the robot isn't in MOUNTS, in localization.py")
+    found = {c: [m.log.get(n) for n in (f"/RealOutputs/VisionProcessor/{c}//TagPoses/{k}" for k in ("Accepted", "Rejected")) if n in m.log] for c in cams}
+    every = [v for logged in found.values() for _, values in logged for v in values if len(v)]
+    if not every:
+        raise CannotCheck("which tags the cameras saw isn't logged")
+    # The code logs where each tag is on the field, so the log has its own map
+    spots, count = np.unique(np.round(np.concatenate(every), 2), axis=0, return_counts=True)
+    tags = []
+    for i in np.argsort(-count):
+        if count[i] >= 5 and all(np.linalg.norm(spots[i][:3] - k[:3]) > 0.1 for k in tags):
+            tags.append(spots[i])
+    if not tags:
+        raise CannotCheck("no tag was seen often enough to know where it is")
+    tags = np.array(tags)
+    clear = tags[:, 2] > 0.7  # Other robots often block the lower ones
+    w, x, y, z = tags[:, 3:].T
+    out_of_tag = np.stack([1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)], -1)
+
+    start = m.grid(step)
+    t = start + step / 2
+    mo, at = loc.motion, t - loc.delay()
+    robot = loc.reference(at)
+    known = np.isfinite(robot[:, 0])
+    # Where no camera saw anything, the wheels lead from one known place to the next. If they end up elsewhere, they slipped
+    wheels = np.c_[np.interp(at, mo.wt, loc.aligned()["x"]), np.interp(at, mo.wt, loc.aligned()["y"])]
+    k = np.flatnonzero(known)
+    for a, b in zip(k, k[1:]):
+        if b - a > 1 and at[b] - at[a] < 8:
+            p, q = robot[a] - wheels[a], robot[b] - wheels[b]
+            if np.hypot(*(q - p)) < 0.4:
+                part = ((at[a + 1:b] - at[a]) / (at[b] - at[a]))[:, None]
+                robot[a + 1:b] = wheels[a + 1:b] + p + part * (q - p)
+                known[a + 1:b] = True
+    start, t, at, robot = start[known], t[known], at[known], robot[known]
+    yaw = np.interp(at, mo.t, mo.yaw) + loc.aligned()["turn"]
+    rows = []
+    for cam in cams:
+        mx, my, mz, up, left = MOUNTS[cam]
+        c, s = np.cos(yaw), np.sin(yaw)
+        lens = np.c_[robot[:, 0] + c * mx - s * my, robot[:, 1] + s * mx + c * my, np.full(len(t), mz)]
+        to = tags[None, :, :3] - lens[:, None]
+        h, e = (yaw + np.radians(left))[:, None], np.radians(up)
+        ahead = to[..., 0] * np.cos(h) + to[..., 1] * np.sin(h)
+        deep = np.maximum(ahead * np.cos(e) + to[..., 2] * np.sin(e), 1e-3)
+        side = (to[..., 0] * np.sin(h) - to[..., 1] * np.cos(h)) / deep
+        down = (ahead * np.sin(e) - to[..., 2] * np.cos(e)) / deep
+        away = np.linalg.norm(to, axis=2)
+        faces = -(to * out_of_tag[None]).sum(2) / away > np.cos(np.radians(50))
+        i, j = np.nonzero((deep > 0.2) & (np.abs(side) < VIEW[0]) & (np.abs(down) < VIEW[1]) & faces & clear & (away > 1) & (away < 6))
+        seen = np.zeros((len(t), len(tags)), bool)
+        for when, values in found[cam]:  # A value stays until the next one is logged
+            a, b = np.maximum(np.searchsorted(when, start, "right") - 1, 0), np.searchsorted(when, start + step)
+            for k in np.unique(i):
+                for v in values[a[k]:max(b[k], a[k] + 1)]:
+                    for tag in v:
+                        seen[k, np.argmin(np.linalg.norm(tags[:, :3] - tag[:3], axis=1))] = True
+        rows.append((cam, dict(t=t[i], side=side[i, j], down=down[i, j], away=away[i, j], turn=np.abs(mo.turn_rate(at[i])),
+                               speed=np.abs(mo.at(at[i], "speed")) if mo.has_wheels else np.zeros(len(i)), seen=seen[i, j])))
+    return rows
+
+
+def _blind(t, seen):
+    """The longest time in which nearly nothing was seen: (first row, last row, how many missed), or None."""
+    best, begin, score = (0, 0, 0), 0, 0
+    for i, ok in enumerate(seen):
+        if score <= 0:
+            begin, score = i, 0
+        score += -3 if ok else 1  # Up to one in four may be seen
+        if score > best[2]:
+            best = begin, i, score
+    a, b, n = best
+    enough = 8 if n == len(seen) else 20  # Nothing in the whole match says more than a gap
+    return best if n >= enough and t[b] - t[a] >= 8 else None  # Another robot in the way is shorter
+
+
+def camera_sight(m, loc):
+    """Cameras seeing the tags in front of them"""
+    m.need_driving()
+    out, data, words, unsure, parts = [], {}, [], [], {}
+    moments = lambda d, k: len(np.unique(d["t"][k]))
+    for cam, d in _expected(m, loc):
+        if moments(d, slice(None)) < (15 if d["seen"].any() else 8):
+            unsure.append(cam)
+            continue
+        parts[cam] = d
+        data[cam] = float(d["seen"].mean())
+        words.append(f"{cam} {data[cam]:.0%}")
+    if not parts:
+        raise CannotCheck("too few moments with a tag in front of a camera")
+
+    # Light and exposure depend on distance and motion, and are usually the same for several cameras
+    patterns = []
+    for hard, easy, verb, title, why in (
+            (lambda d: d["away"] > 4, lambda d: d["away"] < 3.5, ("misses", "miss"), "tags that are far away", "Too little light or exposure, or lenses out of focus, usually look like this"),
+            (lambda d: (d["turn"] > 1) | (d["speed"] > 1.5), lambda d: (d["turn"] < 0.4) & (d["speed"] < 0.8), ("loses", "lose"), "tags while the robot moves",
+             "Pictures that blur because the exposure is too long usually look like this")):
+        # A camera that also misses the easy ones has another problem
+        some = {c: d for c, d in parts.items() if moments(d, easy(d)) >= 5 and d["seen"][easy(d)].mean() > 0.8}
+        if not some:
+            continue
+        d = {k: np.concatenate([x[k] for x in some.values()]) for k in next(iter(some.values()))}
+        if min(moments(d, hard(d)), moments(d, easy(d))) < 25:
+            continue
+        x, y = d["seen"][hard(d)].mean(), d["seen"][easy(d)].mean()
+        if x < 0.6 and y > 0.8:
+            who = [c for c, p in some.items() if hard(p).any() and p["seen"][hard(p)].mean() < 0.6]
+            patterns.append((y - x, f"{who[0]} {verb[0]}" if len(who) == 1 else f"{' and '.join(who)} {verb[1]}" if len(who) == 2 else f"The cameras {verb[1]}", title,
+                             f"They saw {x:.0%} of those tags, and {y:.0%} otherwise. {why}. A saved picture would prove it.", who, hard))
+    if patterns:  # Far tags and fast driving can come together. The bigger difference is the likely one
+        _, who, title, text, cams, hard = max(patterns, key=lambda p: p[0])
+        out.append(Finding(WARN, "camera_sight", f"{who} {title}", text, [], [f"/RealOutputs/VisionProcessor/{c}//TagPoses/Accepted" for c in cams][:2], {}))
+        parts = {c: {k: v[~hard(p)] for k, v in p.items()} for c, p in parts.items()}  # Explained, so don't report it again below
+
+    for cam, d in parts.items():
+        seen = d["seen"]
+        if not len(seen):
+            continue
+        share = float(seen.mean())
+        signals = [f"/RealOutputs/VisionProcessor/{cam}//TagPoses/Accepted", f"/{cam}/CaptureTimestampsUs"]
+        blind = _blind(d["t"], seen)
+        if blind:
+            a, b, _ = blind
+            t0, t1 = float(d["t"][a]), float(d["t"][b])
+            pictures = ((loc.frames[cam] >= t0) & (loc.frames[cam] <= t1)).sum() / (t1 - t0)
+            why = ("It sent almost no pictures, so look at its cable, power and program, not the lens." if pictures < 3 else
+                   f"It still sent {pictures:.0f} pictures per second, so the camera ran but found no tags. Something may have covered the lens or knocked the camera, or it's out of focus. "
+                   "Look at the lens, and at what moves in front of it at that time.")
+            whole = t0 - d["t"][0] < 5 and d["t"][-1] - t1 < 5
+            out.append(Finding(FAIL if b - a >= 40 else WARN, "camera_sight", f"{cam} saw almost no tags" + (" the whole match" if whole else f" for {t1 - t0:.0f} s"),
+                               f"It saw {seen[a:b + 1].mean():.0%} of the tags that were in front of it then. Normal is about {NORMAL:.0%}. " + why, [(t0, t1)], signals, {}))
+            continue
+        # Parts of the picture where it misses tags that it sees elsewhere
+        bad = []
+        for name, k in (("left", d["side"] < -0.17), ("right", d["side"] > 0.17), ("lower", d["down"] > 0.12), ("upper", d["down"] < -0.05)):
+            if min(moments(d, k), moments(d, ~k)) >= 25 and seen[k].mean() < 0.4 and seen[~k].mean() > 0.8:
+                bad.append((seen[k].mean(), seen[~k].mean(), name))
+        if bad:
+            here, rest, name = min(bad)
+            out.append(Finding(WARN, "camera_sight", f"{cam} misses tags in the {name} part of its picture",
+                               f"It saw {here:.0%} of the tags there and {rest:.0%} elsewhere. Something may block that part, or the camera doesn't point where the code thinks.",
+                               [], signals, {}))
+        elif share < 0.6 and moments(d, slice(None)) >= 40:
+            out.append(Finding(WARN, "camera_sight", f"{cam} saw only {share:.0%} of the tags in front of it",
+                               f"Normal is about {NORMAL:.0%}. Look for something in the way, a dirty or unfocused lens, or a bad exposure.", [], signals, {}))
+    text = "Share of the tags that were clearly in front of each camera: " + ", ".join(words) + f". Normal is about {NORMAL:.0%}."
+    if unsure:
+        text += f" Too few chances to tell for {', '.join(unsure)}."
+    numbers = {"tags_seen": data, "tags_seen_lowest": min(data.values())}
+    out.append(Finding(INFO, "camera_sight", "Tags seen", text, data=numbers))
+    return out
+
+
 def camera_delay(m, loc):
     """Camera timestamps"""
     found = loc.delays
@@ -548,4 +720,4 @@ def estimate(m, loc):
     return [Finding(INFO, "estimate", "Position estimate", text, data=data)]
 
 
-CHECKS = [estimate, odometry, wheels, gyro, tilt, camera_rate, camera_delay, camera_angles, camera_heights]
+CHECKS = [estimate, odometry, wheels, gyro, tilt, camera_rate, camera_sight, camera_delay, camera_angles, camera_heights]

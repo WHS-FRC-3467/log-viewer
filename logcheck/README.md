@@ -23,7 +23,7 @@ Copy this folder to `.claude/skills/logcheck` in the robot code, or to `~/.claud
 | Mechanisms | Hot motors, stalled rollers, blocked wheels, swerve modules that point wrong or run slow |
 | Auto | Stopped early, not selected, wrong start, stuck, far off its path |
 | Odometry | Wheel motion thrown out, slip or wrong wheel size, stuck robot, tilt, gyro drift |
-| Cameras | Frame rate, late timestamps, wrong angles, impossible heights |
+| Cameras | Frame rate, tags missed (covered, blocked, too dark or blurred), late timestamps, wrong angles, impossible heights |
 | Position | How far the estimate is from near tags |
 
 Limits are in the code next to each check, in `basic.py` and `localization.py`. They were set with 94 logs from two robots (2025 and 2026).
@@ -31,6 +31,8 @@ Limits are in the code next to each check, in `basic.py` and `localization.py`. 
 ## What it can't do
 
 - It can't know where the robot really was. Errors that all cameras share stay hidden.
+- To know which tags a camera should see, it needs the camera positions in `MOUNTS`, in `localization.py`. Change them when a camera moves.
+- A side camera that is covered for under a minute is often missed, because it rarely has a tag in front of it. Blur from driving is found in fewer than half of matches.
 - It knows this team's signal names. Another team's code needs small changes, mostly in `localization.py`.
 - Swerve motor temperatures aren't in the logs. Swerve battery current is estimated from motor current.
 - The 2025 robot rarely saw two near tags at once, so most of the camera checks can't run on its logs.

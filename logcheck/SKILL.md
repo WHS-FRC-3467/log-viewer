@@ -1,6 +1,6 @@
 ---
 name: logcheck
-description: Read and diagnose FRC robot logs (.wpilog, .wpilog.gz from AdvantageKit). Use when someone asks what went wrong in a match, wants a log checked, asks about brownouts, disconnects, slow loops, odometry, cameras, pose estimation or auto, or wants to compare matches.
+description: Read and diagnose FRC robot logs (.wpilog, .wpilog.gz from AdvantageKit). Use when someone asks what went wrong in a match, wants a log checked, asks about brownouts, disconnects, slow loops, odometry, cameras, cameras that miss tags, pose estimation or auto, or wants to compare matches.
 ---
 
 # Reading robot logs
@@ -35,12 +35,13 @@ Never open a `.wpilog` yourself: it is binary and has over a million values. Use
 
 - **Brownouts**: the roboRIO turns motors off below 6.75 V. The list of what drew the most is partly estimated, because swerve logs motor current and not battery current.
 - **Camera delay**: compares headings from cameras with the gyro while turning. "Left" is what remains after the code's own correction. A gyro with its own delay shifts this by the same amount, so trust changes between matches more than single values under 15 ms.
+- **Tags seen**: the share of tags that a camera saw, out of those that were clearly in front of it and not too low (robots block those). Normal is about 93% for the front cameras; side cameras vary from 70 to 100%. One camera that loses nearly everything while it still sends pictures was probably covered, knocked or unfocused. Several that lose only far tags, or only while moving, point to light or exposure. Those are likely causes, not proof: ask for a saved picture. "Too few chances to tell" is not a pass.
 - **Camera headings**: the cameras that agree with the most others count as right. With two cameras, either can be wrong.
 - **Wheels report more distance than cameras**: worn tread and wrong wheel size don't change with speed. Slip does.
 - **Position estimate**: compared with near tags, joined by wheel motion for up to 0.35 s. It says nothing about times without tags.
 - **Cameras that disconnect within a few seconds after the match** are normal, and left out.
 - **Frozen values**: no new numbers arrived while the robot drove, even if the device still counted as connected. A good early warning.
-- **trend columns**: names end in their unit. `rest_volts` is the battery before the match, `delay_left_ms` is after the code's correction, `estimate_p90_cm` is what the position error stays under 90 % of the time, `odometry_rejected` and `late_loops` are shares from 0 to 1.
+- **trend columns**: names end in their unit. `rest_volts` is the battery before the match, `tags_seen_lowest` is the worst camera's share from 0 to 1, `delay_left_ms` is after the code's correction, `estimate_p90_cm` is what the position error stays under 90 % of the time, `odometry_rejected` and `late_loops` are shares from 0 to 1.
 - The match name comes from the field system. It can differ from the file name.
 - "The file is cut off" is normal. The robot was switched off.
 

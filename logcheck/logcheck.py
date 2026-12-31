@@ -99,7 +99,7 @@ def text(r):
 
 COLUMNS = ["brownouts", "brownout_seconds", "auto_brownouts", "lowest_volts", "rest_volts", "battery_milliohms", "peak_amps", "late_loops", "loop_ms_p95",
            "disconnected_seconds", "freezes", "hottest_celsius", "odometry_rejected", "blocked_wheel_seconds", "stuck_seconds", "wheel_over_camera", "delay_ms", "delay_left_ms",
-           "bad_heights", "estimate_median_cm", "estimate_p90_cm", "auto_paused_seconds", "max_tilt_deg"]
+           "tags_seen_lowest", "bad_heights", "estimate_median_cm", "estimate_p90_cm", "auto_paused_seconds", "max_tilt_deg"]
 
 
 def _safe(path):

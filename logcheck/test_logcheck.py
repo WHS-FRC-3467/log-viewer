@@ -49,7 +49,7 @@ class Writer:
 
 
 def simulate(path, *, delay=0.0, code_fixes=0.0, turned=0.0, slip=1.0, brownouts=0, unplugged=(), flicker=0, blocked=None, frozen=False, slow_loops=0.0, crash=False,
-             reject=(), bad_module=None, controller_lost=False):
+             reject=(), bad_module=None, controller_lost=False, covered=None, off=None, half=None, far=9.0, blurred=False):
     """A robot that drives curves, sees tags with three cameras and has the faults that are asked for."""
     w, rng = Writer(), np.random.default_rng(3467)
     start, auto_end, tele, end = 30.0, 50.0, 53.0, 193.0
@@ -91,6 +91,8 @@ def simulate(path, *, delay=0.0, code_fixes=0.0, turned=0.0, slip=1.0, brownouts
     moving = np.array([on(x) for x in t])
     if blocked is not None:
         moving &= ~((t >= 40) & (t < 45))
+    if blurred:  # Stops now and then, to compare with
+        moving &= t % 10 < 6
     rate = np.where(moving, 1.8 * np.sin(t * 0.9), 0)
     speed = np.where(moving, 1.8 + 0.6 * np.sin(t * 0.23), 0)
     yaw = np.cumsum(rate) * 0.02
@@ -120,16 +122,33 @@ def simulate(path, *, delay=0.0, code_fixes=0.0, turned=0.0, slip=1.0, brownouts
         w.struct(k, "/RealOutputs/SwerveStates/SetpointsOptimized", "SwerveModuleState[]", want)
         w.struct(k, "/RealOutputs/SwerveStates/Measured", "SwerveModuleState[]", got)
         w.struct(k, "/RealOutputs/Odometry/EstimatedPose", "Pose2d", [x[i], y[i], yaw[i]])
-    for c, cam in enumerate(("left", "right", "front")):
+    # Tags all around, facing the middle of the circle that the robot drives
+    middle = np.array([np.mean(x[moving]), np.mean(y[moving])])
+    a = np.radians(np.arange(0, 360, 8))
+    ring = np.c_[middle[0] + 6.6 * np.cos(a), middle[1] + 6.6 * np.sin(a), a + np.pi]
+    for c, (cam, points) in enumerate((("left", 90), ("right", -90), ("front_left", 0))):
         for shot in np.arange(1.5 + c * 0.011, t[-1] - 0.5, 0.05) + rng.uniform(-0.008, 0.008, len(np.arange(1.5 + c * 0.011, t[-1] - 0.5, 0.05))):
-            a = np.interp(shot, t, yaw) + rng.normal(0, 0.004) + (np.radians(turned) if cam == "front" else 0)
+            a = np.interp(shot, t, yaw) + rng.normal(0, 0.004) + (np.radians(turned) if cam == "front_left" else 0)
             px, py = np.interp(shot, t, x) + rng.normal(0, 0.01), np.interp(shot, t, y) + rng.normal(0, 0.01)
             pose = [px, py, 0, np.cos(a / 2), 0, 0, np.sin(a / 2)]
             stamp, log = shot + delay, shot + delay + 0.03
             base = f"/RealOutputs/VisionProcessor/{cam}//"
+            if cam == "right" and off and off[0] <= shot < off[1]:
+                continue
+            to = ring[:, :2] - [px, py]
+            away, way = np.hypot(*to.T), np.arctan2(to[:, 1], to[:, 0])
+            side = np.degrees(np.angle(np.exp(1j * (way - np.interp(shot, t, yaw) - np.radians(points)))))
+            k = (np.abs(side) < 29) & (-np.cos(way - ring[:, 2]) > 0.4) & (away < far)
+            if blurred and np.interp(shot, t, speed) > 0.5:
+                k &= rng.random(len(k)) < 0.05
+            if cam == half:
+                k &= side <= 0
+            if cam == "right" and covered and covered[0] <= shot < covered[1]:
+                k &= False
+            view = ring[k][np.argsort(away[k])]
             w.put(log, f"/{cam}/CaptureTimestampsUs", "int64[]", struct.pack("<q", int(round(stamp * 1e6))))
-            w.struct(log, base + "Poses/Accepted", "Pose3d[]", pose)
-            w.struct(log, base + "TagPoses/Accepted", "Pose3d[]", [[px + 2, py + d, 0.5, 1, 0, 0, 0] for d in (-0.5, 0.5)])
+            w.struct(log, base + "Poses/Accepted", "Pose3d[]", pose if len(view) else [])
+            w.struct(log, base + "TagPoses/Accepted", "Pose3d[]", [[tx, ty, 1.0, np.cos(f / 2), 0, 0, np.sin(f / 2)] for tx, ty, f in view])
             if on(shot):
                 w.number(log, "/RealOutputs/PoseEstimator/Vision/TimestampSeconds", stamp - code_fixes)
         w.flag(1, f"/{cam}/Connected", 1)
@@ -204,8 +223,41 @@ class Faults(unittest.TestCase):
     def test_turned_camera(self):
         r = self.report(turned=2.5)
         self.expect(r, "camera_angles")
-        self.assertTrue(r["findings"][0]["title"].startswith("front "))
-        self.assertAlmostEqual(r["numbers"]["camera_heading_deg"]["front"], 2.5, delta=0.3)
+        self.assertTrue(r["findings"][0]["title"].startswith("front_left "))
+        self.assertAlmostEqual(r["numbers"]["camera_heading_deg"]["front_left"], 2.5, delta=0.3)
+
+    def test_covered_camera(self):
+        r = self.report(covered=(100, 150))
+        self.expect(r, "camera_sight")
+        f = r["findings"][0]
+        self.assertTrue(f["title"].startswith("right saw almost no tags for"), f["title"])
+        self.assertIn("still sent", f["detail"])
+        self.assertAlmostEqual(f["times"][0]["from"], 100, delta=10)
+        self.assertAlmostEqual(f["times"][0]["to"], 150, delta=10)
+
+    def test_camera_that_sees_nothing(self):
+        r = self.report(covered=(0, 999))
+        self.expect(r, "camera_sight")
+        self.assertIn("the whole match", r["findings"][0]["title"])
+        self.assertEqual(r["numbers"]["tags_seen_lowest"], 0)
+
+    def test_camera_that_stops(self):
+        r = self.report(off=(100, 192))
+        self.assertIn("almost no pictures", " ".join(f["detail"] for f in r["findings"]))
+
+    def test_half_covered_camera(self):
+        r = self.report(half="front_left")
+        self.expect(r, "camera_sight")
+        self.assertIn("front_left misses tags in the left part", r["findings"][0]["title"])
+
+    def test_dark_pictures(self):
+        r = self.report(far=4.2)
+        self.expect(r, "camera_sight")
+        self.assertIn("far away", r["findings"][0]["title"])
+
+    def test_blurred_pictures(self):
+        r = self.report(blurred=True)
+        self.assertIn("The cameras lose tags while the robot moves", [f["title"] for f in r["findings"]])
 
     def test_wheel_size(self):
         r = self.report(slip=1.2)
