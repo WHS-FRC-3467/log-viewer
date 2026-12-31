@@ -33,6 +33,10 @@ New season: create `logs-<year>` from the previous storage repo's tooling (`scri
 
 A source can also be `{ "url": "https://host/dir/", "folder": "..." }` for any static host that sends CORS headers and has the same `index.json` format. Logs can still be bundled into the site by committing them to `logs/` here (see `logs/README.md`), which counts against the 1 GB Pages limit.
 
+## Checking logs for problems
+
+[`logcheck/`](logcheck/README.md) is a Python tool that finds common problems in a log, such as brownouts, disconnects, and odometry or camera errors. It also works as a Claude skill. It is not part of the site build.
+
 ## Custom robots, fields, joysticks
 
 Add folders to `assets/` (see `assets/README.md`).

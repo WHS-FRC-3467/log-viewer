@@ -2,3 +2,4 @@ node_modules
 dist
 .cache
 Example Logs/
+__pycache__/
